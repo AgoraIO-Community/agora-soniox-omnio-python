@@ -24,8 +24,8 @@ The sections below (Start Here, Patterns, Anti-Patterns, etc.) remain the canoni
 - Frontend: Next.js 16, React 19, TypeScript, Tailwind CSS, `agora-rtc-react`, `agora-rtm`, `agora-agent-client-toolkit`, and `agora-agent-uikit`
 - Backend: Python FastAPI in `server`
 - Web API facade: Next rewrites in `web/next.config.ts`
-- Auth: Token007 generated from `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`
-- Default agent config: Soniox Omnio MLLM (`SonioxOmnio` vendor, `vendor: soniox`, served through Agora's preview endpoint); requires `SONIOX_API_KEY`; `SONIOX_VOICE` (default `Emma`) and `SONIOX_MODEL` (unset uses the SDK default `omnio-v1`) are optional. Omnio decides end of turn itself, so no `turn_detection` is sent. SDK: `agora-agents>=2.18.0,<3.0.0` in `server/requirements.txt` (`SonioxOmnio` ships in v2.18.0). Never hand-roll the Soniox URL. Routing does not depend on the model or URL: the SDK routes every `vendor: soniox` MLLM through Agora's preview endpoint with `agora-feature: avatar-actions`.
+- Auth: Token007 generated from `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` (the browser gets an RTC + RTM client token from `generate_client_token`)
+- Default agent config: Soniox Omnio MLLM (`SonioxOmnio` vendor, `vendor: soniox`) in a realtime pipeline, with the prompt and greeting on the agent (`Agent.configuration()`); requires `SONIOX_API_KEY`; `SONIOX_VOICE` (default `Emma`) and `SONIOX_MODEL` (unset uses the SDK default `omnio-v1`) are optional. Omnio decides end of turn itself, so no `turn_detection` is sent. SDK: `agora-agents==3.0.0b1` from PyPI, pinned exactly in `server/requirements.txt` (the `v2` branch keeps SDK v2). Never hand-roll the Soniox URL. Each start is an ephemeral session; Soniox Omnio is an early access provider, so the SDK adds `agora-feature: avatar-actions` to every `vendor: soniox` start, whatever the model or URL.
 
 ## Supported Modes
 
@@ -57,7 +57,8 @@ The sections below (Start Here, Patterns, Anti-Patterns, etc.) remain the canoni
 - `web/src/components/ConversationComponent.tsx`: core real-time UI, RTC join, `AgoraVoiceAI`, mic UI.
 - `web/src/services/api.ts`: browser API client.
 - `server/src/server.py`: FastAPI entrypoints.
-- `server/src/agent.py`: async Agora agent lifecycle wrapper.
+- `server/src/agent.py`: async Agora agent lifecycle wrapper (`configuration()`, `start()`, `stop()`).
+- `server/tests/`: pytest suite; `test_agent.py` asserts the exact v3 requests through an httpx mock transport.
 
 ## Patterns
 

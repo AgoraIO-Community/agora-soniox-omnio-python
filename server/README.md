@@ -47,7 +47,7 @@ agora project env write server/.env   # or: agora quickstart env write .
 `.env.example` is the reference template. If you are not using the Agora CLI, edit `.env` and fill in your Agora credentials:
 - `AGORA_APP_ID` - Your Agora App ID (Required)
 - `AGORA_APP_CERTIFICATE` - Your Agora App Certificate (Required)
-- Agora Conversational AI (with access to the preview endpoint that serves Soniox Omnio) should be enabled for this project
+- Agora Conversational AI should be enabled for this project, with access to the Soniox Omnio early access feature
 
 If you still need to authenticate with the CLI:
 
@@ -70,7 +70,7 @@ agora project use my-first-voice-agent
 agora project env write server/.env
 ```
 
-**Note**: The service uses Token007 authentication generated from `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`. The agent is a Soniox Omnio speech-to-speech (MLLM) session and needs `SONIOX_API_KEY` in `server/.env`; `SONIOX_VOICE` (default `Emma`) and `SONIOX_MODEL` (unset uses the SDK default `omnio-v1`) are optional. It is built with `SonioxOmnio`, which sends `vendor: soniox` and the Soniox Omnio WebSocket URL; the SDK routes every `vendor: soniox` MLLM through Agora's preview endpoint with `agora-feature: avatar-actions`. Stopping an agent not held in memory goes through `create_preview_session_clients` because `client.stop_agent()` only reaches production. The FastAPI sample uses `AsyncAgora` so the request path matches the local Agora guidance for async frameworks.
+**Note**: The service uses Token007 authentication generated from `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`. The agent is a Soniox Omnio speech-to-speech (MLLM) session and needs `SONIOX_API_KEY` in `server/.env`; `SONIOX_VOICE` (default `Emma`) and `SONIOX_MODEL` (unset uses the SDK default `omnio-v1`) are optional. `Agent.configuration()` puts the prompt and greeting on the agent (`AgoraAgent(client=..., instructions=..., greeting=...)`) and adds `SonioxOmnio`, which sends `vendor: soniox` and the Soniox Omnio WebSocket URL, with `.with_mllm()`. Each start is an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`); Soniox Omnio is an early access provider, so the SDK adds `agora-feature: avatar-actions` to every `vendor: soniox` start. Stop uses the in-memory session, or `client.stop_agent(agent_id)` for a session this process does not hold; both call `POST /v1/projects/{appid}/sessions/{id}:stop`, and a session that has already ended counts as stopped. The FastAPI sample uses `AsyncAgora` (default host `https://agents.api.agora.io`) so the request path matches the local Agora guidance for async frameworks.
 
 ### 2. Install Dependencies
 
@@ -120,7 +120,7 @@ curl -X POST http://localhost:8000/stopAgent \
 
 ## Turn detection
 
-Soniox Omnio decides the end of each turn itself, so the server sends no `turn_detection` and there is nothing to configure.
+Soniox Omnio decides the end of each turn itself, so the server sends no `pipeline.turn_detection` and there is nothing to configure.
 
 ## API Endpoints
 
@@ -128,9 +128,21 @@ Soniox Omnio decides the end of each turn itself, so the server sends no `turn_d
 - `POST /startAgent` - Start an agent
 - `POST /stopAgent` - Stop an agent
 
-`/get_config` now issues one-hour RTC plus RTM tokens. The web client renews both before expiry, matching the reference Next.js session model.
+`/get_config` issues one-hour RTC plus RTM client tokens with `generate_client_token` (no Conversational AI REST privilege). It returns 400 for a channel name over 64 bytes or a `uid` above 2147483647. The web client renews both tokens before expiry, matching the reference Next.js session model.
+
+`/startAgent` takes `{ channelName, rtcUid, userUid }` and returns `data.agent_id`, the v3 session ID. Unknown fields such as `parameters` are ignored. `/stopAgent` succeeds for a session that has already ended; other stop failures return 500.
 
 The repo-level `bun run verify:local:fastapi` check exercises this FastAPI app through the Next proxy path, but it swaps in a fake agent implementation so route wiring can be verified without depending on a live agent start.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest                      # from server/
+pytest -k dry_run -s        # print the resolved v3 start request
+```
+
+`tests/test_agent.py` drives the real SDK through an httpx `MockTransport` and asserts the exact v3 requests: the ephemeral URL, the `agora-feature` header, pipeline, MLLM, credential and params, no turn detection, lifecycle and transport, no v2 fields, and stop by handle and by ID (including already-stopped and failure cases). Verified on Python 3.10 and 3.13.
 
 ## Requirements
 
@@ -143,5 +155,6 @@ This project uses `agora-agents` (import `agora_agent`):
 - Package: `agora_agent`
 - Agent builder: `agora_agent.agentkit.Agent` with fluent `.with_mllm()` API
 - Vendor: `SonioxOmnio` from `agora_agent.agentkit.vendors` (Soniox Omnio)
-- SDK: `agora-agents>=2.18.0,<3.0.0` in `requirements.txt` (`SonioxOmnio` ships in v2.18.0)
-- Token: `agora_agent.agentkit.token.generate_convo_ai_token`
+- SDK: `agora-agents==3.0.0b1` in `requirements.txt` (exact pin, so pip installs the pre-release). The `v2` branch keeps the SDK v2 version.
+- Client: `AsyncAgora(app_id=..., app_certificate=...)`
+- Token: `agora_agent.generate_client_token` for the browser's RTC + RTM token

@@ -2,13 +2,13 @@
 
 A voice agent on Soniox Omnio, a speech-to-speech model. A Next.js voice client talks to a FastAPI backend that starts the agent with the Agora Python Agent SDK (`SonioxOmnio`). You talk, the agent hears your audio and answers in the Soniox voice you pick (Emma by default), and the UI shows live transcripts, agent state and latency metrics. Latency metrics are not yet available for Soniox Omnio sessions, so the latency panel stays empty.
 
-The SDK routes every `vendor: soniox` MLLM, Soniox Omnio included, through Agora's preview endpoint with `agora-feature: avatar-actions`, so there is nothing extra to configure.
+This version uses the Agora Agents Python SDK v3 (`agora-agents==3.0.0b1`, pinned exactly in `server/requirements.txt`, so pip installs the pre-release). Soniox Omnio is an early access (EAP) provider: each start is an ephemeral session, and the SDK adds the `agora-feature: avatar-actions` header to every session whose `mllm.vendor` is `soniox`, so there is nothing extra to configure. Your Agora project must be entitled to the early access feature. The [`v2`](https://github.com/AgoraIO-Community/agora-soniox-omnio-python/tree/v2) branch keeps the SDK v2 version (`agora-agents>=2.18.0,<3.0.0`).
 
 ## Requirements
 
 - Python 3.10+, [Bun](https://bun.sh), and Node.js 22+
 - The [Agora CLI](https://github.com/AgoraIO/cli)
-- An Agora project with an App ID and App Certificate ([Agora Console](https://console.agora.io)), with Conversational AI enabled
+- An Agora project with an App ID and App Certificate ([Agora Console](https://console.agora.io)), with Conversational AI enabled and entitled to the Soniox Omnio early access feature
 - A Soniox API key ([soniox.com](https://soniox.com))
 
 ## Quick start
@@ -71,9 +71,9 @@ The backend reads `server/.env` (loaded in `server/src/server.py`).
 
 1. The browser calls `/api/get_config`. FastAPI returns the App ID, one RTC+RTM token for a concrete user UID, a channel name and the agent UID.
 2. The browser joins the RTC channel, logs in to RTM and publishes the microphone.
-3. The browser calls `/api/startAgent`. FastAPI builds the agent with `SonioxOmnio` and starts it in the channel.
-4. Transcripts, agent state, metrics and errors arrive in the browser over RTM. Your transcript appears once per completed turn; the agent's transcript streams per sentence.
-5. On hang-up the browser calls `/api/stopAgent` with the agent ID.
+3. The browser calls `/api/startAgent`. FastAPI builds the agent (prompt and greeting on the agent, `SonioxOmnio` as its realtime model) and starts it as an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`). The response's `agent_id` is the session ID.
+4. Transcripts and agent state arrive in the browser over RTM. Your transcript appears once per completed turn; the agent's transcript streams per sentence.
+5. On hang-up the browser calls `/api/stopAgent` with the agent ID. Stopping a session that has already ended succeeds.
 
 ## Language
 
@@ -95,7 +95,7 @@ bun run verify:local:fastapi
 bun run verify:web:proxy
 ```
 
-These run without cloud credentials. For a real session, start the app with valid credentials and confirm the agent greets you and transcripts appear. If the agent does not join, run `agora project doctor --deep`.
+These run without cloud credentials. The backend tests drive the real SDK through an httpx mock transport and assert the exact v3 requests; `(cd server && venv/bin/python -m pytest -k dry_run -s tests)` prints the resolved start request body. For a real session, start the app with valid credentials and confirm the agent greets you and transcripts appear. If the agent does not join, run `agora project doctor --deep`. A 400 or 403 from the start request usually means the project is not entitled to the Soniox Omnio early access feature.
 
 ## Deploy
 
