@@ -39,7 +39,7 @@
   - `agora-agent-client-toolkit` and `agora-agent-uikit` for transcript, state, metrics, and visualizer UI
 - Backend service:
   - Python FastAPI owns token generation and agent lifecycle through `agora-agents`
-- Third-party services: Agora Conversational AI with Soniox Omnio MLLM (preview endpoint)
+- Third-party services: Agora Conversational AI with Soniox Omnio MLLM (early access, ephemeral sessions)
 
 ## 5. Module Responsibilities & Directory Structure
 

@@ -19,8 +19,8 @@ invariants:
     summary: Agora App Certificate and Soniox API key stay in the Python backend.
   - id: token.uid-concrete
     summary: Backend resolves missing, zero, or negative UIDs before issuing RTC+RTM tokens.
-  - id: soniox.preview-route
-    summary: Never override the Soniox URL; the SDK routes every vendor soniox MLLM through the preview endpoint, whatever the model or URL.
+  - id: soniox.early-access
+    summary: Never override the Soniox URL; every start is an ephemeral session and the SDK adds agora-feature avatar-actions for every vendor soniox MLLM, whatever the model or URL.
   - id: audio.mute-sends-silence
     summary: muting sends silence before releasing the mic because the model ends the turn when it hears silence
 stable_contracts:
@@ -36,7 +36,7 @@ stable_contracts:
 
 ## Goal
 
-Add a voice agent that runs on Soniox Omnio, a speech-to-speech model, to a Python application. The user talks in the browser, the agent hears the audio directly (no separate speech recognition, LLM and text-to-speech stages) and replies in a Soniox voice. The browser shows live transcripts, agent state and latency metrics. A FastAPI backend issues Agora tokens and starts and stops the agent with the Agora Python Agent SDK. A Next.js client handles audio and the UI. Soniox Omnio is served through Agora's preview endpoint; the SDK routes it automatically.
+Add a voice agent that runs on Soniox Omnio, a speech-to-speech model, to a Python application. The user talks in the browser, the agent hears the audio directly (no separate speech recognition, LLM and text-to-speech stages) and replies in a Soniox voice. The browser shows live transcripts, agent state and latency metrics. A FastAPI backend issues Agora tokens and starts and stops the agent with the Agora Python Agent SDK. A Next.js client handles audio and the UI. Soniox Omnio is an early access provider: each start is an ephemeral session and the SDK adds the feature header automatically.
 
 If you are adding this to an existing Python app, you need the backend half (token generation, `SonioxOmnio` agent, start and stop). The web client in `web/` is the reference for the browser half.
 
@@ -44,8 +44,8 @@ If you are adding this to an existing Python app, you need the backend half (tok
 
 - Python 3.10 or newer (FastAPI, uvicorn) for `server/`.
 - [bun](https://bun.sh), Node.js 22+; Next.js 16 and React 19 for `web/`.
-- SDK: `pip install "agora-agents>=2.18.0,<3.0.0"` (import name `agora_agent`). `SonioxOmnio` ships in v2.18.0.
-- An Agora project with an App ID and App Certificate, with Conversational AI enabled ([Agora Console](https://console.agora.io)).
+- SDK: `pip install "agora-agents==3.0.0b1"` (import name `agora_agent`). The exact pin installs this pre-release. The `v2` branch keeps the SDK v2 version (`agora-agents>=2.18.0,<3.0.0`).
+- An Agora project with an App ID and App Certificate, with Conversational AI enabled and entitled to the Soniox Omnio early access feature ([Agora Console](https://console.agora.io)).
 - A Soniox API key (https://soniox.com).
 
 ## Quick start
@@ -91,15 +91,16 @@ Two processes: `web/` (Next.js client) and `server/` (FastAPI). The browser only
 
 1. `GET /api/get_config`: FastAPI returns the App ID, one RTC+RTM token for a concrete user UID, a channel name and the agent UID.
 2. The browser joins the RTC channel, logs in to RTM with the same token and publishes the microphone.
-3. `POST /api/startAgent` with `{ channelName, rtcUid, userUid }`: FastAPI builds the agent and starts it in the channel.
+3. `POST /api/startAgent` with `{ channelName, rtcUid, userUid }`: FastAPI builds the agent and starts it as an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`). `data.agent_id` is the session ID.
 4. The agent subscribes to the user's audio, talks to Soniox Omnio, and publishes the reply into the channel.
-5. Transcripts, agent state, metrics and errors arrive in the browser over RTM.
-6. `POST /api/stopAgent` with `{ agentId }` ends the session.
+5. Transcripts and agent state arrive in the browser over RTM.
+6. `POST /api/stopAgent` with `{ agentId }` ends the session (`POST /v1/projects/{appid}/sessions/{id}:stop`).
 
 Key files:
 
 - [server/src/server.py](../../server/src/server.py): routes, request models, token generation, error mapping.
-- [server/src/agent.py](../../server/src/agent.py): builds, starts and stops the Soniox Omnio agent.
+- [server/src/agent.py](../../server/src/agent.py): builds (`configuration()`), starts and stops the Soniox Omnio agent.
+- [server/tests/test_agent.py](../../server/tests/test_agent.py): asserts the exact v3 requests through an httpx mock transport.
 - [web/next.config.ts](../../web/next.config.ts): the `/api/*` rewrites.
 - [web/src/services/api.ts](../../web/src/services/api.ts): browser fetch helpers.
 - [web/src/components/LandingPage.tsx](../../web/src/components/LandingPage.tsx): config fetch, agent start, RTM login, token renewal, teardown.
@@ -109,12 +110,10 @@ Key files:
 
 ### Tokens
 
-Two kinds of token are involved, both from `agora_agent.agentkit.token.generate_convo_ai_token`:
-
-- User token (RTC and RTM in one string), issued in `get_config` for a concrete non-zero UID (RTM rejects UID 0):
+The browser gets one user token (RTC and RTM in one string) from `get_config`, issued for a concrete non-zero UID (RTM rejects UID 0) with `generate_client_token` from `agora_agent`. It can join the channel and read agent events over RTM, but carries no Conversational AI REST privilege:
 
 ```python
-token = generate_convo_ai_token(
+token = generate_client_token(
     app_id=app_id,
     app_certificate=app_certificate,
     channel_name=channel_name,
@@ -123,55 +122,61 @@ token = generate_convo_ai_token(
 )
 ```
 
-- A ConvoAI token for the agent REST calls. `AsyncAgora(area=Area.US, app_id=..., app_certificate=...)` creates it for you during `session.start()`. You only build one by hand when stopping by agent ID (below).
+`get_config` returns 400 for a channel name longer than 64 bytes or a `uid` above 2147483647. The agent's own token and the REST authentication come from `AsyncAgora(app_id=..., app_certificate=...)`; the SDK handles both. The client uses the default global host, `https://agents.api.agora.io`.
 
 ### Building and starting the agent
 
-From `server/src/agent.py`:
+From `server/src/agent.py`. The prompt and greeting live on the agent, not on the Soniox vendor:
 
 ```python
-# SONIOX_MODEL is passed only when set; otherwise the SDK default (omnio-v1) applies.
-mllm_options = {"model": self.soniox_model} if self.soniox_model else {}
-mllm = SonioxOmnio(
-    api_key=self.soniox_api_key,
-    voice=self.soniox_voice,
-    instructions=EMMA_PROMPT,
-    greeting_message=self.greeting,
-    **mllm_options,
-)
+def configuration(self) -> AgoraAgent:
+    """The Soniox Omnio speech-to-speech agent (no STT, LLM or TTS stages)."""
+    mllm_options: Dict[str, Any] = {}
+    if self.soniox_model:
+        mllm_options["model"] = self.soniox_model
+    mllm = SonioxOmnio(
+        api_key=self.soniox_api_key,
+        voice=self.soniox_voice,
+        # Optional: Omnio answers in the caller's language. To keep the
+        # whole call in one language, add single_language=True and/or
+        # initial_language="en".
+        **mllm_options,
+    )
+    return AgoraAgent(
+        client=self.client,
+        instructions=EMMA_PROMPT,
+        greeting=self.greeting,
+    ).with_mllm(mllm)
+```
 
-parameters = {
-    "data_channel": "rtm",
-    "enable_error_message": True,
-    "enable_metrics": True,
-}
+`Agent.start` validates its arguments (empty channel, channel over 64 bytes, UIDs that are not positive or are above 2147483647 raise `ValueError`), then:
 
-agora_agent = AgoraAgent(
-    client=self.client,
-    advanced_features={"enable_rtm": True},
-    parameters=parameters,
-).with_mllm(mllm)
-
-session = agora_agent.create_async_session(
+```python
+# An ephemeral session runs this configuration once without saving it.
+session = self.configuration().create_async_session(
     channel=channel_name,
     agent_uid=str(agent_uid),
     remote_uids=[str(user_uid)],
-    enable_string_uid=False,
     idle_timeout=30,
-    expires_in=3600,
+    max_duration=3600,  # hard stop after one hour (seconds)
+    audio_scenario="chorus",  # web client → ultra-low-latency chorus profile
 )
 agent_id = await session.start()
 ```
 
-Imports: `from agora_agent import Area, AsyncAgora`, `from agora_agent.agentkit import Agent as AgoraAgent`, `from agora_agent.agentkit.vendors import SonioxOmnio`. Keep the `AsyncAgora` client for the process lifetime and the session objects by `agent_id` so you can stop them later.
+Imports: `from agora_agent import AsyncAgora`, `from agora_agent.agentkit import Agent as AgoraAgent`, `from agora_agent.agentkit.vendors import SonioxOmnio`. Keep the `AsyncAgora` client for the process lifetime and the session objects by `agent_id` so you can stop them later. `Agent(client=...)` accepts an injected client; the tests pass one with an httpx mock transport.
 
 ### What the SDK does for you
 
+- Starts an ephemeral session: `POST /v1/projects/{appid}/sessions/ephemeral`. The configuration is used once and not saved.
+- Detects Soniox Omnio (`vendor: soniox`) as an early access provider and adds the `agora-feature: avatar-actions` header to the start request, whatever the model or URL. Early access providers run as ephemeral sessions only; the SDK refuses to save them as reusable agents.
+- Sends `agent.instructions` (the prompt), `agent.greeting` (`{"mode": "text", "text": ...}`) and `agent.pipeline` with `mode: realtime` and one `mllm`.
 - Sends `vendor: soniox` with the Soniox Omnio URL (`wss://interactions-rt.soniox.com/v1/interactions-websocket`) and model `omnio-v1` by default. Do not set the URL.
-- Omnio decides end of turn itself and transcribes the caller itself, so no `turn_detection` or `input_audio_transcription` is sent.
-- Sets `advanced_features.enable_mllm`.
-- Routes every `vendor: soniox` MLLM, for the whole session lifecycle (start and stop through the session), through Agora's preview endpoint with `agora-feature: avatar-actions`. The model and URL play no part.
-- `voice` is a Soniox Omnio voice (default `Emma`), `instructions` becomes the system prompt and `greeting_message` is spoken when the agent joins.
+- Sends the Soniox key as `credential: {mode: byok, fields: {api_key}}` and the voice as `params.voice` (default `Emma`).
+- Omnio decides end of turn itself and transcribes the caller itself, so no `pipeline.turn_detection` or `input_audio_transcription` is sent.
+- Maps `idle_timeout` and `max_duration` to `lifecycle.idle_timeout_ms` and `lifecycle.max_duration_ms`, and `audio_scenario` to `transport.audio_scenario`.
+
+The v2 fields `advanced_features.enable_rtm`, `parameters.data_channel`, `enable_metrics`, `enable_error_message`, `enable_string_uid` and `expires_in` do not exist in v3 and are not sent. Print the full resolved start request with `cd server && pytest -k dry_run -s`.
 
 ### Transcripts and events
 
@@ -179,24 +184,21 @@ Caller transcripts arrive once per completed turn. Agent transcripts stream per 
 
 ### Stopping by agent ID
 
-`session.stop()` works while the process still holds the session. After a restart (or when the in-memory session is stale) stop by ID. `client.stop_agent()` targets production only, so a preview agent must go through the preview clients with a ConvoAI token. From `Agent.stop`:
+`Agent.stop` uses the in-memory session when this process started it, else stops by session ID with `client.stop_agent(agent_id)` (for example after a restart). Both call `POST /v1/projects/{appid}/sessions/{id}:stop` with no feature header. The SDK treats 404 `TaskNotFound` and 409 `TaskNotRunning` as already stopped, so stopping an ended session succeeds. Other failures raise and the route returns 500. From `Agent.stop`:
 
 ```python
-agents, _ = create_preview_session_clients(self.client, [PreviewFeatures.SONIOX_OMNIO])
-token = generate_convo_ai_token(
-    app_id=self.app_id,
-    app_certificate=self.app_certificate,
-    channel_name="stop",
-    uid=0,
-)
-await agents.stop(
-    self.app_id,
-    agent_id,
-    request_options={"additional_headers": {"Authorization": f"agora token={token}"}},
-)
+session = self._sessions.pop(agent_id, None)
+try:
+    if session:
+        await session.stop()
+    else:
+        await self.client.stop_agent(agent_id)
+except Exception:
+    if session:
+        self._sessions[agent_id] = session
+    logger.exception("Failed to stop Agora agent agent_id=%s", agent_id)
+    raise
 ```
-
-(`from agora_agent.agentkit.preview import PreviewFeatures, create_preview_session_clients`.)
 
 ## API contract
 
@@ -204,22 +206,22 @@ All successful responses are `{ "code": 0, "msg": "success", "data": ... }`.
 
 | Endpoint | Request | Response |
 | -------- | ------- | -------- |
-| `GET /api/get_config` | Query `channel?`, `uid?`. A missing, zero or negative `uid` is replaced by a generated one. | `data.app_id`, `data.token`, `data.uid`, `data.channel_name`, `data.agent_uid` |
-| `POST /api/startAgent` | `{ channelName, rtcUid, userUid, parameters? }`. Only `parameters.output_audio_codec` is read. | `data.agent_id`, `data.channel_name`, `data.status` |
+| `GET /api/get_config` | Query `channel?`, `uid?`. A missing, zero or negative `uid` is replaced by a generated one. A channel over 64 bytes or a `uid` above 2147483647 returns 400. | `data.app_id`, `data.token`, `data.uid`, `data.channel_name`, `data.agent_uid` |
+| `POST /api/startAgent` | `{ channelName, rtcUid, userUid }`. Unknown fields (such as an old `parameters` object) are ignored. | `data.agent_id` (the v3 session ID), `data.channel_name`, `data.status` |
 | `POST /api/stopAgent` | `{ agentId }` | `{ code: 0, msg: "success" }` |
 
-`ValueError` (empty channel, non-positive UID) maps to 400; other errors map to 500. FastAPI serves the same routes without the `/api` prefix.
+`ValueError` (empty channel, channel over 64 bytes, non-positive UID or UID above 2147483647) maps to 400; other errors map to 500. FastAPI serves the same routes without the `/api` prefix.
 
 ## Customize
 
 | Change | Edit |
 | ------ | ---- |
-| Persona and prompt | `EMMA_PROMPT` in `server/src/agent.py` (sent as the `messages` system entry). |
-| Greeting | `DEFAULT_GREETING` in `server/src/agent.py`. |
+| Persona and prompt | `EMMA_PROMPT` in `server/src/agent.py` (sent as `agent.instructions`; keep it free of angle brackets). |
+| Greeting | `DEFAULT_GREETING` in `server/src/agent.py` (sent as `agent.greeting`). |
 | Voice and model | `SONIOX_VOICE` and `SONIOX_MODEL` in `server/.env`. |
 | Language | `single_language`, `initial_language`, `language_hints` on `SonioxOmnio(...)`. |
 | Other Soniox session fields | `params={...}` on `SonioxOmnio(...)`, for example `timezone` or `max_duration_ms`. See the [Soniox Omnio configuration docs](https://docs.soniox.com/omnio/configuration). |
-| Idle timeout and session length | `idle_timeout` and `expires_in` in `create_async_session`. |
+| Idle timeout and session length | `idle_timeout` and `max_duration` (seconds) in `create_async_session`. |
 | Backend port | Launch with `PORT=<n>` and point `AGENT_BACKEND_URL` at it. |
 | UI | `web/src/components/` (pre-call card, transcript, metrics, status). |
 | New API route | FastAPI route in `server/src/server.py`, a rewrite in `web/next.config.ts`, a helper in `web/src/services/api.ts`, then extend `web/scripts/verify-api-contracts.ts`. |
@@ -234,14 +236,14 @@ bun run verify:local:fastapi
 bun run verify:web:proxy
 ```
 
-These need no cloud credentials. Check the installed SDK: `venv/bin/python -c "import importlib.metadata as m; print(m.version('agora-agents'))"` should print 2.18.0 or later. For a live check, run `bun run dev` with real credentials: the agent joins, speaks the greeting, your speech appears as one transcript per turn, and the agent's reply streams sentence by sentence. The latency panel stays empty because Soniox Omnio sessions do not publish latency metrics yet. If the agent does not join, run `agora project doctor --deep`.
+These need no cloud credentials. `server/tests/test_agent.py` drives the real SDK through an httpx `MockTransport` and asserts the exact v3 requests (ephemeral URL, `agora-feature` header, pipeline, credential, no turn detection, lifecycle, transport, no v2 fields, stop by handle and by ID, already-stopped and failure cases). `cd server && venv/bin/python -m pytest -k dry_run -s tests` prints the resolved start body. Check the installed SDK: `venv/bin/python -c "import importlib.metadata as m; print(m.version('agora-agents'))"` should print 3.0.0b1. For a live check, run `bun run dev` with real credentials: the agent joins, speaks the greeting, your speech appears as one transcript per turn, and the agent's reply streams sentence by sentence. The latency panel stays empty because Soniox Omnio sessions do not publish latency metrics yet. If the agent does not join, run `agora project doctor --deep`. A 400 or 403 from the start request usually means the project is not entitled to the Soniox Omnio early access feature.
 
 ## Gotchas
 
-- Do not change the Soniox URL. Routing does not depend on the model or URL: the SDK routes every `vendor: soniox` MLLM through Agora's preview endpoint with `agora-feature: avatar-actions`.
+- Do not change the Soniox URL. The SDK adds `agora-feature: avatar-actions` to every `vendor: soniox` start, whatever the model or URL.
 - `voice` must be a Soniox Omnio voice name such as `Emma`.
 - Keep `AGORA_APP_CERTIFICATE` and `SONIOX_API_KEY` on the server. Never return them from a route or expose them to the browser.
-- `client.stop_agent()` cannot stop a Soniox Omnio preview agent. Use `session.stop()` or the preview-client path above.
+- Early access providers run as ephemeral sessions only. Do not try to save this configuration as a reusable agent; the SDK rejects it.
 - `idle_timeout=30` stops the agent 30 seconds after the last remote user leaves the channel. Raise it if users reconnect slowly.
 - Omnio decides end of turn itself. The SDK sends no `turn_detection` or `input_audio_transcription`, and `SonioxOmnio` has no option for them.
 - Omnio answers in the caller's language unless `single_language` or `initial_language` is set.

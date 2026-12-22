@@ -5,13 +5,10 @@ High-level API for managing Agora Conversational AI Agents.
 """
 import logging
 import os
-import time
 from typing import Any, Dict, Optional
 
-from agora_agent import Area, AsyncAgora
+from agora_agent import AsyncAgora
 from agora_agent.agentkit import Agent as AgoraAgent
-from agora_agent import generate_convo_ai_token
-from agora_agent.agentkit.preview import PreviewFeatures, create_preview_session_clients
 from agora_agent.agentkit.vendors import SonioxOmnio
 
 logger = logging.getLogger("uvicorn.error")
@@ -27,21 +24,25 @@ DEFAULT_VOICE = "Emma"
 
 # Soniox Omnio is configured with SonioxOmnio, which fills in the Soniox URL
 # and sends `vendor: soniox`. Omnio decides the end of each turn itself, so no
-# turn_detection is sent. The SDK routes every `vendor: soniox` MLLM through
-# Agora's preview endpoint (agora-feature: avatar-actions); the model and URL
-# play no part in routing. The model is passed only when SONIOX_MODEL is set,
-# so the SDK default (omnio-v1) applies otherwise.
+# turn_detection is sent. Soniox Omnio is an early access provider: the SDK
+# runs it as an ephemeral session and adds the `agora-feature: avatar-actions`
+# header to the start request. The model is passed only when SONIOX_MODEL is
+# set, so the SDK default (omnio-v1) applies otherwise. The prompt and greeting
+# live on the agent.
+
+MAX_CHANNEL_NAME_BYTES = 64
+MAX_RTC_UID = 2147483647
 
 
 class Agent:
     """
     High-level wrapper for Agora Conversational AI Agent operations.
-    
-    Uses AgentSession for full lifecycle management (start/stop),
-    which handles Token007 authentication automatically.
+
+    Start ephemeral RTC sessions. The SDK signs the agent's RTC + RTM token and
+    authenticates the REST calls from the App ID and App Certificate.
     """
-    
-    def __init__(self):
+
+    def __init__(self, client: Optional[AsyncAgora] = None):
         self.app_id = os.getenv("AGORA_APP_ID")
         self.app_certificate = os.getenv("AGORA_APP_CERTIFICATE")
         self.greeting = DEFAULT_GREETING
@@ -55,63 +56,61 @@ class Agent:
         self.soniox_voice = (os.getenv("SONIOX_VOICE") or "").strip() or DEFAULT_VOICE
         self.soniox_model = (os.getenv("SONIOX_MODEL") or "").strip() or None
 
-        self.client = AsyncAgora(
-            area=Area.US,
+        # The default host is https://agents.api.agora.io. Tests inject a client
+        # with a mocked HTTP transport.
+        self.client = client or AsyncAgora(
             app_id=self.app_id,
             app_certificate=self.app_certificate,
         )
 
-        # Track active sessions by agent_id
+        # Track active sessions by session ID
         self._sessions: Dict[str, Any] = {}
 
-    async def start(
-        self,
-        channel_name: str,
-        agent_uid: int,
-        user_uid: int,
-        output_audio_codec: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Start a Soniox Omnio speech-to-speech agent."""
-        if not channel_name or not str(channel_name).strip():
-            raise ValueError("channel_name is required and cannot be empty")
-        if agent_uid <= 0:
-            raise ValueError("agent_uid is required and cannot be empty")
-        if user_uid <= 0:
-            raise ValueError("user_uid is required and cannot be empty")
-
+    def configuration(self) -> AgoraAgent:
+        """The Soniox Omnio speech-to-speech agent (no STT, LLM or TTS stages)."""
         mllm_options: Dict[str, Any] = {}
         if self.soniox_model:
             mllm_options["model"] = self.soniox_model
         mllm = SonioxOmnio(
             api_key=self.soniox_api_key,
             voice=self.soniox_voice,
-            instructions=EMMA_PROMPT,
-            greeting_message=self.greeting,
+            # Optional: Omnio answers in the caller's language. To keep the
+            # whole call in one language, add single_language=True and/or
+            # initial_language="en".
             **mllm_options,
         )
-
-        parameters = {
-            "data_channel": "rtm",
-            "enable_error_message": True,
-            "enable_metrics": True,
-        }
-        if isinstance(output_audio_codec, str) and output_audio_codec.strip():
-            parameters["output_audio_codec"] = output_audio_codec.strip()
-
-        # RTM delivers transcripts, agent state, metrics and errors to the browser.
-        agora_agent = AgoraAgent(
+        return AgoraAgent(
             client=self.client,
-            advanced_features={"enable_rtm": True},
-            parameters=parameters,
+            instructions=EMMA_PROMPT,
+            greeting=self.greeting,
         ).with_mllm(mllm)
 
-        session = agora_agent.create_async_session(
+    async def start(
+        self,
+        channel_name: str,
+        agent_uid: int,
+        user_uid: int,
+    ) -> Dict[str, Any]:
+        """Start a Soniox Omnio speech-to-speech agent."""
+        if not channel_name or not str(channel_name).strip():
+            raise ValueError("channel_name is required and cannot be empty")
+        if len(str(channel_name).encode("utf-8")) > MAX_CHANNEL_NAME_BYTES:
+            raise ValueError(f"channel_name must be at most {MAX_CHANNEL_NAME_BYTES} bytes")
+        if agent_uid <= 0:
+            raise ValueError("agent_uid is required and cannot be empty")
+        if user_uid <= 0:
+            raise ValueError("user_uid is required and cannot be empty")
+        if agent_uid > MAX_RTC_UID or user_uid > MAX_RTC_UID:
+            raise ValueError(f"agent_uid and user_uid must be at most {MAX_RTC_UID}")
+
+        # An ephemeral session runs this configuration once without saving it.
+        session = self.configuration().create_async_session(
             channel=channel_name,
             agent_uid=str(agent_uid),
             remote_uids=[str(user_uid)],
-            enable_string_uid=False,
             idle_timeout=30,
-            expires_in=3600,
+            max_duration=3600,  # hard stop after one hour (seconds)
+            audio_scenario="chorus",  # web client → ultra-low-latency chorus profile
         )
 
         logger.info(
@@ -142,7 +141,7 @@ class Agent:
             agent_uid,
             user_uid,
         )
-        
+
         return {
             "agent_id": agent_id,
             "channel_name": channel_name,
@@ -150,36 +149,26 @@ class Agent:
         }
 
     async def stop(self, agent_id: str) -> None:
-        """Stop a running agent. Falls back to the stateless client path."""
+        """Stop a session. Succeeds if it has already ended or is already stopping.
+
+        Uses the in-memory session when this process started it, else stops by
+        session ID (for example after a restart). Early access sessions need no
+        agora-feature header after start, so both paths call the ordinary
+        POST /sessions/{id}:stop.
+        """
         if not agent_id or not str(agent_id).strip():
             raise ValueError("agent_id is required and cannot be empty")
 
         session = self._sessions.pop(agent_id, None)
-        if session:
-            try:
+        try:
+            if session:
                 await session.stop()
-                logger.info("Stopped Agora agent from active session agent_id=%s", agent_id)
-                return
-            except Exception:
-                # Fall back to the stateless SDK path if the in-memory session is stale.
-                logger.warning(
-                    "Failed to stop Agora agent from active session; falling back to stop by ID through the Soniox Omnio preview route agent_id=%s",
-                    agent_id,
-                    exc_info=True,
-                )
+            else:
+                await self.client.stop_agent(agent_id)
+        except Exception:
+            if session:
+                self._sessions[agent_id] = session
+            logger.exception("Failed to stop Agora agent agent_id=%s", agent_id)
+            raise
 
-        # client.stop_agent() targets the production endpoint, which does not
-        # know about preview agents. Stop by ID through the Soniox Omnio preview route.
-        logger.info("Stopping Soniox Omnio preview agent by ID agent_id=%s", agent_id)
-        agents, _ = create_preview_session_clients(self.client, [PreviewFeatures.SONIOX_OMNIO])
-        token = generate_convo_ai_token(
-            app_id=self.app_id,
-            app_certificate=self.app_certificate,
-            channel_name="stop",
-            uid=0,
-        )
-        await agents.stop(
-            self.app_id,
-            agent_id,
-            request_options={"additional_headers": {"Authorization": f"agora token={token}"}},
-        )
+        logger.info("Stopped Agora agent agent_id=%s", agent_id)
